@@ -4,7 +4,6 @@ import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import mlx.core as mx
 
@@ -13,6 +12,7 @@ from mlx_audio.tts.models.base import BatchGenerationResult
 from .conditioners import TokenizedText
 from .pocket_tts import (
     _AudioChunkBuffer,
+    _AudioPrompt,
     _format_duration,
     _SamplingParams,
     _Sentence,
@@ -28,6 +28,7 @@ class _Request:
     ref_audio: str | mx.array | None
     sampling: _SamplingParams
     sentences: deque[_Sentence] = field(default_factory=deque)
+    source: _AudioPrompt | _Speaker | None = None
     speaker: _Speaker | None = None
     buffer: _AudioChunkBuffer | None = None
     finished: bool = False
@@ -138,7 +139,7 @@ def _packets(model, pipeline, rows):
 
 
 def _prepare_batch(model, requests, tail, verbose, kwargs):
-    # A single row and per-request sampling overrides use generate().
+    # A single row and sampling overrides use the single-request decoder.
     if (
         len(requests) == 1
         or not model._can_accelerate()
@@ -154,33 +155,24 @@ def _prepare_batch(model, requests, tail, verbose, kwargs):
 
     # A rejected batch must not wait for compilation or prefill speculative
     # speaker caches. Keep any loaded prompts for the serial requests.
-    job = model._phonon_warmup
-    pipeline = job.pipeline if job is not None else None
-    default_path = default_speaker = None
+    defaults = {}
     for req in requests:
-        prompt = model._resolve_audio_prompt(req.voice, req.ref_audio, verbose)
-        if (
-            default_speaker is not None
-            and isinstance(prompt, Path)
-            and prompt == default_path
-        ):
-            req.speaker = default_speaker
-            continue
-        req.speaker = model._prepare_speaker(prompt, pipeline)
-        if not req.speaker.supported:
+        req.source = model._resolve_speaker(
+            req.voice, req.ref_audio, verbose, defaults=defaults
+        )
+        if not req.source.supported:
             return None
-        if req.speaker.default_key is not None:
-            default_path, default_speaker = prompt, req.speaker
 
+    job = model._ensure_phonon_warmup()
+    pipeline = job.pipeline or job.wait()
     if pipeline is None:
-        pipeline = model._ensure_phonon_warmup().wait()
-        if pipeline is None:
-            return None
+        return None
     for req in requests:
-        model._prefill_speaker(req.speaker, pipeline)
-        # A true batch skips the prefill draw for cached default voices.
+        req.speaker = model._prepare_speaker(req.source, pipeline)
+        # Only explicit audio prompts consume prefill draws in a true batch.
         if req.speaker.prefix and req.speaker.default_key is None:
             mx.random.normal((1, model.flow_lm.ldim))
+        req.source = None
     return pipeline
 
 
@@ -250,28 +242,17 @@ def generate(
     pipeline = _prepare_batch(model, requests, frames_after_eos, verbose, kwargs)
     if pipeline is None:
         for req in requests:
-            if req.speaker is None:
-                parts = model.generate(
-                    req.text,
-                    voice=req.voice,
-                    ref_audio=req.ref_audio,
-                    temperature=req.sampling.temperature,
-                    stream=stream,
-                    streaming_interval=streaming_interval,
-                    frames_after_eos=frames_after_eos,
-                    verbose=verbose,
-                    **kwargs,
-                )
-            else:
-                parts = model._generate_request(
-                    req.text,
-                    req.speaker,
-                    req.sampling,
-                    stream,
-                    streaming_interval,
-                    frames_after_eos,
-                )
-            for part in parts:
+            source = req.source
+            if source is None:
+                source = model._resolve_speaker(req.voice, req.ref_audio, verbose)
+            for part in model._generate_request(
+                req.text,
+                source,
+                req.sampling,
+                stream,
+                streaming_interval,
+                frames_after_eos,
+            ):
                 yield BatchGenerationResult(
                     audio=part.audio,
                     sequence_idx=req.index,

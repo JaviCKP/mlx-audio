@@ -480,7 +480,7 @@ class Pipeline:
         # near the normal 50-token chunk size. No user text or voice is used.
         tokens = self.conditioner.prepare(" test" * 48)
         prompt = self.conditioner(tokens).astype(mx.float32)
-        prefix = self._speaker[1] if self._speaker is not None else ()
+        prefix = self._speaker.prefix if self._speaker is not None else ()
         offset = prefix[0][0].shape[2] if prefix else 0
         length = offset + prompt.shape[1]
         fast_prompt = None
@@ -507,9 +507,9 @@ class Pipeline:
         # A missing or malformed optional sidecar must not break other voices.
         if self._default_voice is not None and self._default_voice.is_file():
             try:
-                speaker = model._prepare_speaker(self._default_voice, self)
-                if speaker.supported:
-                    model._prefill_speaker(speaker, self)
+                source = model._load_speaker(self._default_voice, self)
+                if source.supported:
+                    model._prepare_speaker(source, self)
             except Exception:
                 logging.getLogger(__name__).debug(
                     "Unable to prepare the default voice", exc_info=True
