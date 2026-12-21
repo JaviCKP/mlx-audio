@@ -496,7 +496,7 @@ class Model(nn.Module):
             return
 
         self._refresh_generation_weights()
-        self.mimi.reset_state()
+        decoder = self.mimi.decoder_stream()
         self._run_flow_lm(model_state=model_state, text_tokens=tokens)
 
         # The first frame always runs alone. Reuse its compiled graph if
@@ -552,7 +552,7 @@ class Model(nn.Module):
             prev = latents[:, -1:]
             decoded = latents * self.flow_lm.emb_std + self.flow_lm.emb_mean
             quantized = self.mimi.quantizer(decoded.transpose(0, 2, 1))
-            pcm = self.mimi.decode_step(quantized)[0, 0]
+            pcm = decoder.decode_step(quantized)[0, 0]
             frames = mx.split(pcm, count)
             mx.eval(flags, frames, kv, prev)
             decisions = flags.tolist()

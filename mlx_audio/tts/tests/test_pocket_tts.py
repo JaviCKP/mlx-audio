@@ -1188,6 +1188,26 @@ def test_streaming_decoder_preserves_window_and_reset(config):
     np.testing.assert_allclose(actual, decode(), atol=1e-5)
 
 
+def test_grouped_streams_keep_independent_decoder_history(config):
+    model = Model(config)
+    sampling = model._sampling_params(temperature=0, eos_threshold=1e9)
+
+    def stream(text):
+        state = model.init_state()
+        state["_sampling"] = sampling
+        return model._decode_sentence(state, model._prepare_sentence(text, 0))
+
+    expected = list(stream("Hello world."))
+    first = stream("Hello world.")
+    head = next(first)
+    other = stream("Another test!")
+    next(other)
+    other.close()
+    np.testing.assert_array_equal(
+        mx.concatenate([head, *first]), mx.concatenate(expected)
+    )
+
+
 @pytest.mark.parametrize("tail", [0, 1, 3])
 def test_stream_yields_correct_audio_tail(config, tail):
     model = Model(config)
