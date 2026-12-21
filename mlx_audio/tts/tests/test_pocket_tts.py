@@ -273,12 +273,9 @@ def test_speaker_condition_is_cached_after_load_and_refreshed_on_reload(config):
 
         # Prefill and successive audio steps only add the materialized vector.
         state = model.init_state()
-        model._run_flow_lm(state, text_tokens=mx.array([[1, 2]]))
-        for _ in range(3):
-            latent, _ = model._run_flow_lm(
-                state, backbone_input_latents=mx.zeros((1, 1, 4))
-            )
-            mx.eval(latent)
+        sentence = pocket_tts._Sentence(mx.array([[1, 2]]), 3, 3)
+        frames = list(model._decode_sentence(state, sentence))
+        assert len(frames) == 3
         assert calls.call_count == 1
         assert set(dict(tree_flatten(model.parameters()))) == set(weights)
 
@@ -345,11 +342,9 @@ def test_stored_speaker_latents_are_projected(config, tmp_path):
     voice = tmp_path / "voice.safetensors"
     latents = mx.arange(16).reshape(1, 8, 2).astype(mx.float32)
     mx.save_safetensors(str(voice), {"speaker_wavs": latents})
-    with patch.object(Model, "_run_flow_lm") as run:
+    with patch.object(Model, "_prefill_flow_cache") as prefill:
         model.get_state_for_audio_prompt(voice)
-    assert mx.array_equal(
-        run.call_args.kwargs["audio_conditioning"], latents.transpose(0, 2, 1)
-    ).item()
+    assert mx.array_equal(prefill.call_args.args[1], latents.transpose(0, 2, 1)).item()
 
 
 def test_overrides_restore_when_prompt_loading_fails(config):
@@ -741,10 +736,10 @@ def test_bundled_latents_work_without_encoder(config, tmp_path):
     latents = mx.arange(16).reshape(1, 8, 2).astype(mx.float32)
     voice = tmp_path / "voice.safetensors"
     mx.save_safetensors(str(voice), {"speaker_wavs": latents})
-    with patch.object(Model, "_run_flow_lm") as run:
+    with patch.object(Model, "_prefill_flow_cache") as prefill:
         model.get_state_for_audio_prompt(voice)
     expected = latents.transpose(0, 2, 1) @ model.speaker_proj_weight.T
-    assert mx.array_equal(run.call_args.kwargs["audio_conditioning"], expected).item()
+    assert mx.array_equal(prefill.call_args.args[1], expected).item()
     with pytest.raises(ValueError, match="omits the speaker encoder"):
         model._encode_audio(mx.ones((1, 1, 16)))
 
@@ -849,8 +844,10 @@ def test_prefill_skips_sampling_and_preserves_random_sequence(config):
     mx.random.seed(42)
     with patch.object(FlowLMModel, "__call__") as sample:
         state = model.init_state()
-        model._run_flow_lm(state, audio_conditioning=mx.ones((1, 3, 8)))
-        model._run_flow_lm(state, text_tokens=mx.array([[1, 2]]))
+        model._prefill_flow_cache(state, mx.ones((1, 3, 8)))
+        model._prefill_flow_cache(
+            state, model.flow_lm.conditioner(TokenizedText(mx.array([[1, 2]])))
+        )
     sample.assert_not_called()
     assert model._get_flow_cache_num_frames(state) == 5
     assert mx.array_equal(
@@ -874,7 +871,9 @@ def test_prefill_preserves_legacy_float32_promotion(config):
         noise_clamp=None,
         eos_threshold=-4,
     )
-    model._run_flow_lm(new_state, text_tokens=tokens)
+    model._prefill_flow_cache(
+        new_state, model.flow_lm.conditioner(TokenizedText(tokens))
+    )
     for old, new in zip(old_state["flow_cache"], new_state["flow_cache"]):
         assert new.keys.dtype == mx.float32
         assert mx.array_equal(old.keys, new.keys).item()

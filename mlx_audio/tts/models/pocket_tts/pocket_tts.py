@@ -148,10 +148,6 @@ class Model(nn.Module):
         self.lsd_decode_steps = config.lsd_decode_steps
         self.noise_clamp = config.noise_clamp
         self.eos_threshold = config.eos_threshold
-        self._empty_conditioning = mx.zeros((1, 0, self.flow_lm.dim))
-        # Private buffers are excluded from parameters(), which the loader evals.
-        # Materialize this on its owning stream before an audio worker uses it.
-        mx.eval(self._empty_conditioning)
         self._sampling_params()
         self._compiled_block = None
         self._phonon_warmup = None
@@ -311,41 +307,12 @@ class Model(nn.Module):
             state["voice_embedding"] = self.flow_lm.voice_name.for_voice(voice)
         return state
 
-    def _run_flow_lm(
-        self,
-        model_state: dict[str, Any],
-        text_tokens: mx.array | None = None,
-        backbone_input_latents: mx.array | None = None,
-        audio_conditioning: mx.array | None = None,
-    ) -> tuple[mx.array, mx.array] | None:
-        text_embeddings = (
-            self.flow_lm.conditioner(TokenizedText(text_tokens))
-            if text_tokens is not None and text_tokens.shape[1]
-            else self._empty_conditioning
+    def _prefill_flow_cache(self, model_state, conditioning: mx.array) -> None:
+        self.flow_lm.transformer(
+            conditioning.astype(mx.float32), model_state["flow_cache"]
         )
-        if audio_conditioning is not None and audio_conditioning.shape[1]:
-            text_embeddings = mx.concatenate(
-                [text_embeddings, audio_conditioning], axis=1
-            )
-        if backbone_input_latents is None or backbone_input_latents.shape[1] == 0:
-            # Prefill the transformer cache with float32 conditioning.
-            text_embeddings = text_embeddings.astype(mx.float32)
-            self.flow_lm.transformer(text_embeddings, model_state["flow_cache"])
-            # Advance the sampling RNG once per prefill without evaluating a latent.
-            mx.random.normal((1, self.flow_lm.ldim))
-            return None
-        sampling = model_state.get("_sampling") or self._sampling_params()
-        output_embeddings, is_eos = self.flow_lm(
-            sequence=backbone_input_latents,
-            text_embeddings=text_embeddings,
-            cache=model_state["flow_cache"],
-            lsd_decode_steps=sampling.lsd_decode_steps,
-            temp=sampling.temperature,
-            noise_clamp=sampling.noise_clamp,
-            eos_threshold=sampling.eos_threshold,
-            voice_embedding=model_state.get("voice_embedding"),
-        )
-        return output_embeddings[:, None, :], is_eos
+        # Preserve the single-step sampler's random sequence without sampling a latent.
+        mx.random.normal((1, self.flow_lm.ldim))
 
     def _encode_audio(self, audio: mx.array) -> mx.array:
         encoded = self.mimi.encode_to_latent(audio)
@@ -359,7 +326,7 @@ class Model(nn.Module):
         prompt = self._load_audio_prompt(audio_conditioning)
         model_state = self.init_state()
         if prompt.shape[1]:
-            self._run_flow_lm(model_state=model_state, audio_conditioning=prompt)
+            self._prefill_flow_cache(model_state, prompt)
         self._slice_flow_cache(model_state, prompt.shape[1])
         return model_state
 
@@ -498,7 +465,9 @@ class Model(nn.Module):
 
         self._refresh_generation_weights()
         decoder = self.mimi.decoder_stream()
-        self._run_flow_lm(model_state=model_state, text_tokens=tokens)
+        self._prefill_flow_cache(
+            model_state, self.flow_lm.conditioner(TokenizedText(tokens))
+        )
 
         # The first frame always runs alone. Reuse its compiled graph if
         # the remaining budget cannot fill even one full block.
