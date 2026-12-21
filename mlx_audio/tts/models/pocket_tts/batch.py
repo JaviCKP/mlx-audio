@@ -2,30 +2,56 @@
 
 import math
 import time
-from typing import NamedTuple
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import mlx.core as mx
 
 from mlx_audio.tts.models.base import BatchGenerationResult
 
 from .conditioners import TokenizedText
-from .pocket_tts import _AudioChunkBuffer, _format_duration, _SamplingParams
+from .pocket_tts import (
+    _AudioChunkBuffer,
+    _format_duration,
+    _SamplingParams,
+    _Sentence,
+    _Speaker,
+)
 
 
-class _Request(NamedTuple):
+@dataclass(slots=True)
+class _Request:
+    index: int
     text: str
     voice: str | None
     ref_audio: str | mx.array | None
     sampling: _SamplingParams
+    sentences: deque[_Sentence] = field(default_factory=deque)
+    speaker: _Speaker | None = None
+    buffer: _AudioChunkBuffer | None = None
+    finished: bool = False
+    token_count: int = field(init=False)
+
+    def __post_init__(self):
+        self.token_count = len(self.text.split())
+
+    @property
+    def sentence(self):
+        return self.sentences[0]
+
+    @property
+    def prompt_length(self):
+        return self.sentence.prompt.shape[1] + self.speaker.length
 
 
 def _prefill(pipeline, rows, capacity):
     # Right padding is invisible to causal attention. Each decoder row
     # resumes at its real text length, including its own speaker prefix.
-    tokens = [s.prompt for s, _, _ in rows]
-    prefixes = [prefix for _, _, prefix in rows]
+    tokens = [row.sentence.prompt for row in rows]
+    prefixes = [row.speaker.prefix for row in rows]
     lengths = [x.shape[1] for x in tokens]
-    offsets = {p[0][0].shape[2] if p else 0 for p in prefixes}
+    offsets = {row.speaker.length for row in rows}
 
     def embed(ids):
         return pipeline.conditioner(TokenizedText(ids)).astype(mx.float32)
@@ -66,28 +92,26 @@ def _prefill(pipeline, rows, capacity):
     return pipeline.prefill(embed(ids), capacity, prefix)
 
 
-def _packets(model, pipeline, rows, sampling):
+def _packets(model, pipeline, rows):
     from .phonon import _TILE_FRAMES, _capacity, _condition
 
     conditions, controls, noises = [], [], []
     size = len(rows)
-    limit = max(s.limit for s, _, _ in rows)
-    lengths = [
-        s.prompt.shape[1] + (prefix[0][0].shape[2] if prefix else 0)
-        for s, _, prefix in rows
-    ]
-    required = max(length + s.limit for length, (s, _, _) in zip(lengths, rows))
-    capacity = _capacity(required)
+    limit = max(row.sentence.limit for row in rows)
+    capacity = _capacity(max(row.prompt_length + row.sentence.limit for row in rows))
     cache = _prefill(pipeline, rows, capacity)
-    for (s, voice, _), length, params in zip(rows, lengths, sampling):
-        conditions.append(_condition(model, voice))
-        controls.append([0, length, s.limit, s.tail, params.eos_threshold])
+    for row in rows:
+        s = row.sentence
+        conditions.append(_condition(model, row.speaker.embedding))
+        controls.append(
+            [0, row.prompt_length, s.limit, s.tail, row.sampling.eos_threshold]
+        )
         # Each row consumes one independent random draw. Padding after the
         # draw keeps the samples independent of other rows' lengths and EOS.
         noises.append(
             mx.pad(mx.random.normal((s.limit, 32)), [(0, limit - s.limit), (0, 0)])
         )
-    std = mx.array([math.sqrt(p.temperature) for p in sampling], mx.float32)
+    std = mx.array([math.sqrt(row.sampling.temperature) for row in rows], mx.float32)
     noise = mx.stack(noises) * std[:, None, None]
     cond = mx.stack(conditions)
     ctl = mx.array(controls, mx.float32)
@@ -122,21 +146,42 @@ def _prepare_batch(model, requests, tail, verbose, kwargs):
         or kwargs.get("lsd_decode_steps") not in (None, 1)
         or kwargs.get("eos_threshold") is not None
     ):
-        return None, (), ()
-    pipeline = model._ensure_phonon_warmup().wait()
+        return None
+    for req in requests:
+        req.sentences.extend(model._sentences(req.text, tail))
+        if any(not s.supported for s in req.sentences):
+            return None
+
+    # A rejected batch must not wait for compilation or prefill speculative
+    # speaker caches. Keep any loaded prompts for the serial requests.
+    job = model._phonon_warmup
+    pipeline = job.pipeline if job is not None else None
+    default_path = default_speaker = None
+    for req in requests:
+        prompt = model._resolve_audio_prompt(req.voice, req.ref_audio, verbose)
+        if (
+            default_speaker is not None
+            and isinstance(prompt, Path)
+            and prompt == default_path
+        ):
+            req.speaker = default_speaker
+            continue
+        req.speaker = model._prepare_speaker(prompt, pipeline)
+        if not req.speaker.supported:
+            return None
+        if req.speaker.default_key is not None:
+            default_path, default_speaker = prompt, req.speaker
+
     if pipeline is None:
-        return None, (), ()
-    sentences = [list(model._sentences(req.text, tail)) for req in requests]
-    if any(not s.supported for parts in sentences for s in parts):
-        return None, (), ()
-    speakers = [
-        model._prepare_speaker(
-            model._resolve_audio_prompt(req.voice, req.ref_audio, verbose),
-            pipeline,
-        )
-        for req in requests
-    ]
-    return pipeline, sentences, speakers
+        pipeline = model._ensure_phonon_warmup().wait()
+        if pipeline is None:
+            return None
+    for req in requests:
+        model._prefill_speaker(req.speaker, pipeline)
+        # A true batch skips the prefill draw for cached default voices.
+        if req.speaker.prefix and req.speaker.default_key is None:
+            mx.random.normal((1, model.flow_lm.ldim))
+    return pipeline
 
 
 def _normalize_inputs(model, texts, voices, ref_audios, temperature, kwargs):
@@ -163,8 +208,10 @@ def _normalize_inputs(model, texts, voices, ref_audios, temperature, kwargs):
     if any(not isinstance(t, str) or not t.strip() for t in texts):
         raise ValueError("Each prompt must be a nonempty string.")
     return [
-        _Request(text, voice, ref, model._sampling_params(temp, **kwargs))
-        for text, voice, ref, temp in zip(texts, voices, ref_audios, temperatures)
+        _Request(i, text, voice, ref, model._sampling_params(temp, **kwargs))
+        for i, (text, voice, ref, temp) in enumerate(
+            zip(texts, voices, ref_audios, temperatures)
+        )
     ]
 
 
@@ -185,15 +232,14 @@ def generate(
         return
     start = time.perf_counter()
     rate = model.sample_rate
-    token_counts = [len(req.text.split()) for req in requests]
 
-    def result(idx, audio, final):
+    def result(req, audio, final):
         return BatchGenerationResult(
             audio=audio,
-            sequence_idx=idx,
+            sequence_idx=req.index,
             samples=audio.size,
             sample_rate=rate,
-            token_count=token_counts[idx],
+            token_count=req.token_count,
             audio_duration=_format_duration(audio.size / rate),
             processing_time_seconds=time.perf_counter() - start,
             peak_memory_usage=mx.get_peak_memory() / 1e9,
@@ -201,12 +247,10 @@ def generate(
             is_final_chunk=final,
         )
 
-    pipeline, sentences, speakers = _prepare_batch(
-        model, requests, frames_after_eos, verbose, kwargs
-    )
-    if pipeline is None or any(not speaker.supported for speaker in speakers):
-        for i, req in enumerate(requests):
-            if pipeline is None:
+    pipeline = _prepare_batch(model, requests, frames_after_eos, verbose, kwargs)
+    if pipeline is None:
+        for req in requests:
+            if req.speaker is None:
                 parts = model.generate(
                     req.text,
                     voice=req.voice,
@@ -219,11 +263,9 @@ def generate(
                     **kwargs,
                 )
             else:
-                # Reuse the prepared prefix instead of loading the voice again.
-                state = model._speaker_state(speakers[i], pipeline)
-                parts = model._generate_from_state(
+                parts = model._generate_request(
                     req.text,
-                    state,
+                    req.speaker,
                     req.sampling,
                     stream,
                     streaming_interval,
@@ -232,7 +274,7 @@ def generate(
             for part in parts:
                 yield BatchGenerationResult(
                     audio=part.audio,
-                    sequence_idx=i,
+                    sequence_idx=req.index,
                     samples=part.samples,
                     sample_rate=part.sample_rate,
                     token_count=part.token_count,
@@ -245,46 +287,33 @@ def generate(
 
         return
 
-    # A true batch skips the prefill draw for cached default voices.
-    for speaker in speakers:
-        if speaker.prefix and not speaker.is_default:
-            mx.random.normal((1, model.flow_lm.ldim))
-    buffers = [
-        _AudioChunkBuffer(rate, streaming_interval if stream else None)
-        for _ in requests
-    ]
-    for j in range(max(map(len, sentences))):
-        indices = [i for i, parts in enumerate(sentences) if j < len(parts)]
-        rows = [
-            (sentences[i][j], speakers[i].embedding, speakers[i].prefix)
-            for i in indices
-        ]
-        # A later sentence can have fewer active rows in a different layout.
-        active_sampling = [requests[i].sampling for i in indices]
-        for offset, pcm, stops in _packets(model, pipeline, rows, active_sampling):
-            for row, i in enumerate(indices):
-                buf = buffers[i]
-                if buf is None:
+    for req in requests:
+        req.buffer = _AudioChunkBuffer(rate, streaming_interval if stream else None)
+
+    active = [req for req in requests if req.sentences]
+    while active:
+        for offset, pcm, stops in _packets(model, pipeline, active):
+            for i, (req, stop) in enumerate(zip(active, stops, strict=True)):
+                if req.finished:
                     continue
-                count = min(pcm.shape[1], stops[row] - offset)
+                count = min(pcm.shape[1], stop - offset)
                 if count > 0:
-                    audio = pcm[row, :count].reshape(-1)
+                    audio = pcm[i, :count].reshape(-1)
                     if not stream:
-                        buf.push(audio)
+                        req.buffer.push(audio)
                         continue
                     for frame in mx.split(audio, count):
-                        chunk = buf.push(frame)
+                        chunk = req.buffer.push(frame)
                         if chunk is not None:
-                            yield result(i, chunk, False)
-                # EOS may fall at the very first position of a new block.
+                            yield result(req, chunk, False)
+                # EOS may fall at the first position of a new block.
                 # Deliver each final marker once, even for an empty tail.
-                if (
-                    stream
-                    and stops[row] <= offset + pcm.shape[1]
-                    and j + 1 == len(sentences[i])
-                ):
-                    buffers[i] = None
-                    yield result(i, buf.flush(), True)
+                if stream and stop <= offset + pcm.shape[1] and len(req.sentences) == 1:
+                    req.finished = True
+                    yield result(req, req.buffer.flush(), True)
+        for req in active:
+            req.sentences.popleft()
+        active = [req for req in active if req.sentences]
     if not stream:
-        for i, buf in enumerate(buffers):
-            yield result(i, buf.flush(), True)
+        for req in requests:
+            yield result(req, req.buffer.flush(), True)

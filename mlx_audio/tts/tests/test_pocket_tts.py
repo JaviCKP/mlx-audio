@@ -1589,6 +1589,60 @@ def test_long_speaker_fallback_loads_once_and_matches_serial(
     np.testing.assert_array_equal(mx.random.state[0], key)
 
 
+@pytest.mark.parametrize("unsupported", ["sentence", "speaker"])
+def test_batch_checks_bounds_before_compilation_or_speaker_prefill(
+    config, monkeypatch, unsupported
+):
+    from types import SimpleNamespace
+
+    from mlx_audio.tts.models.pocket_tts import batch
+
+    model = Model(config)
+    monkeypatch.setattr(model, "_can_accelerate", lambda sampling=None: True)
+
+    def unexpected(*args):
+        pytest.fail("A rejected batch should not wait or prefill speaker caches")
+
+    model._phonon_warmup = SimpleNamespace(pipeline=None, wait=unexpected)
+    monkeypatch.setattr(model, "_prefill_speaker", unexpected)
+    requests = batch._normalize_inputs(
+        model, ["First", "Second"], None, None, [0.2, 0.6], {}
+    )
+    if unsupported == "sentence":
+        monkeypatch.setattr(pocket_tts, "_MAX_PROMPT_TOKENS", 0)
+    else:
+        monkeypatch.setattr(pocket_tts, "_MAX_PREFIX_FRAMES", 4)
+    with patch.object(
+        model, "_load_audio_prompt", side_effect=[mx.ones((1, n, 8)) for n in (3, 5)]
+    ) as load:
+        assert batch._prepare_batch(model, requests, None, False, {}) is None
+        assert load.call_count == (0 if unsupported == "sentence" else 2)
+
+
+def test_batch_reuses_default_voice_loaded_before_warmup(config, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from mlx_audio.tts.models.pocket_tts import batch
+
+    model = Model(config)
+    monkeypatch.setattr(model, "_can_accelerate", lambda sampling=None: True)
+    path = tmp_path / "default-voice.safetensors"
+    mx.save_safetensors(str(path), {"emb": mx.ones((1, 3, 8))})
+    pipeline = SimpleNamespace(_speaker=None, _default_voice=path)
+    model._phonon_warmup = SimpleNamespace(pipeline=None, wait=lambda: pipeline)
+    requests = batch._normalize_inputs(model, ["First", "Second"], None, None, 0.7, {})
+    key = mx.random.state[0]
+    with patch.object(
+        model, "_load_audio_prompt", wraps=model._load_audio_prompt
+    ) as load:
+        assert batch._prepare_batch(model, requests, None, False, {}) is pipeline
+    load.assert_called_once_with(path)
+    assert (
+        requests[0].speaker.prefix is requests[1].speaker.prefix is pipeline._speaker[1]
+    )
+    assert mx.random.state[0] is key
+
+
 def test_batch_serial_fallback_keeps_input_indices(config):
     model = Model(config)
     part = pocket_tts._build_generation_result(mx.ones(8), 16, 0, 0, 1)
@@ -1615,7 +1669,9 @@ def test_batch_streaming_keeps_individual_tails_and_indices(
 
     model = Model(config)
     monkeypatch.setattr(model, "_can_accelerate", lambda sampling=None: True)
-    monkeypatch.setattr(model, "_phonon_warmup", SimpleNamespace(wait=object))
+    monkeypatch.setattr(
+        model, "_phonon_warmup", SimpleNamespace(pipeline=None, wait=object)
+    )
     monkeypatch.setattr(
         model, "_prepare_speaker", lambda *args, **kwargs: pocket_tts._Speaker(None)
     )
@@ -1623,8 +1679,8 @@ def test_batch_streaming_keeps_individual_tails_and_indices(
         pocket_tts, "split_into_best_sentences", lambda tok, text: text.split("|")
     )
 
-    def packets(model, pipeline, rows, sampling):
-        temp = [p.temperature for p in sampling]
+    def packets(model, pipeline, rows):
+        temp = [row.sampling.temperature for row in rows]
         if isinstance(temperature, list):
             assert temp == temperature[-len(rows) :]
         else:
@@ -1672,13 +1728,13 @@ def test_batch_prompt_bounds_padded_tokens_and_retains_row_order():
         return [x[:, 0]]
 
     pipeline = SimpleNamespace(conditioner=lambda t: t.tokens, prefill=prefill)
-    rows = [
-        (
-            pocket_tts._Sentence(mx.full((1, 32 + i % 8), i), 120, 3),
-            None,
-            (),
+    rows = []
+    for i in range(32):
+        row = batch._Request(
+            i, "text", None, None, pocket_tts._SamplingParams(0.7, 1, None, -4)
         )
-        for i in range(32)
-    ]
+        row.sentences.append(pocket_tts._Sentence(mx.full((1, 32 + i % 8), i), 120, 3))
+        row.speaker = pocket_tts._Speaker()
+        rows.append(row)
     (ids,) = batch._prefill(pipeline, rows, 512)
     np.testing.assert_array_equal(ids, np.arange(32))

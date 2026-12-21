@@ -77,14 +77,24 @@ class _AudioChunkBuffer:
         return mx.concatenate(frames) if len(frames) > 1 else frames[0]
 
 
-class _Speaker(NamedTuple):
-    embedding: mx.array | None
+@dataclass(slots=True)
+class _Speaker:
+    """A voice embedding, a cached prefix, or conditioning awaiting prefill."""
+
+    embedding: mx.array | None = None
     prefix: tuple = ()
-    is_default: bool = False
+    conditioning: mx.array | None = None
+    default_key: tuple | None = None
+
+    @property
+    def length(self):
+        if self.conditioning is not None:
+            return self.conditioning.shape[1]
+        return self.prefix[0][0].shape[2] if self.prefix else 0
 
     @property
     def supported(self):
-        return not self.prefix or self.prefix[0][0].shape[2] <= _MAX_PREFIX_FRAMES
+        return self.length <= _MAX_PREFIX_FRAMES
 
 
 class _Sentence(NamedTuple):
@@ -548,46 +558,75 @@ class Model(nn.Module):
 
     def _prepare_speaker(self, prompt, pipeline) -> _Speaker:
         if self.flow_lm.voice_name is not None:
-            if pipeline.voices is None:
+            if pipeline is None or pipeline.voices is None:
                 return _Speaker(self.flow_lm.voice_name.for_voice(prompt))
             index = self.flow_lm.voice_name.index_for_voice(prompt)
             return _Speaker(pipeline.voices[index])
-        if isinstance(prompt, Path):
-            prefix = pipeline.default_prefix(self, prompt)
-            if prefix is not None:
-                return _Speaker(None, prefix, is_default=True)
-        # Preparing a batch must not consume random draws before we know
-        # whether its rows will run together or as separate requests.
-        conditioning = self._load_audio_prompt(prompt)
-        return _Speaker(None, self._speaker_prefix(conditioning))
 
-    def _speaker_prefix(self, conditioning):
-        if not conditioning.shape[1]:
-            return ()
+        # Inspect the prompt length before waiting for a pipeline or building KV.
+        key = None
+        if isinstance(prompt, Path):
+            default = (
+                pipeline._default_voice if pipeline is not None else self._default_voice
+            )
+            if prompt == default:
+                stat = prompt.stat()
+                key = (
+                    stat.st_dev,
+                    stat.st_ino,
+                    stat.st_size,
+                    stat.st_mtime_ns,
+                    stat.st_ctime_ns,
+                )
+                cached = pipeline._speaker if pipeline is not None else None
+                if cached is not None and cached[0] == key:
+                    return _Speaker(prefix=cached[1], default_key=key)
+        return _Speaker(conditioning=self._load_audio_prompt(prompt), default_key=key)
+
+    @property
+    def _default_voice(self):
+        if self.flow_lm.voice_name is None and self.config.model_path:
+            return _voice_paths(self.config.model_path)[1]
+        return None
+
+    def _prefill_speaker(self, speaker, pipeline):
+        if speaker.conditioning is None or not speaker.length:
+            return
         caches = self.flow_lm.make_cache()
-        self.flow_lm.transformer(conditioning.astype(mx.float32), caches)
-        return tuple(cache.state for cache in caches)
+        self.flow_lm.transformer(speaker.conditioning.astype(mx.float32), caches)
+        speaker.prefix = tuple(cache.state for cache in caches)
+        speaker.conditioning = None
+        if (
+            pipeline is not None
+            and speaker.default_key is not None
+            and speaker.supported
+        ):
+            # Materialize before publishing to a caller on another stream.
+            mx.eval(speaker.prefix)
+            pipeline._speaker = (speaker.default_key, speaker.prefix)
 
     def _request_state(self, prompt, pipeline):
-        if pipeline is None:
+        if isinstance(prompt, _Speaker):
+            speaker = prompt
+        elif pipeline is None:
             return self.get_state_for_audio_prompt(prompt)
-        speaker = self._prepare_speaker(prompt, pipeline)
-        return self._speaker_state(speaker, pipeline)
+        else:
+            speaker = self._prepare_speaker(prompt, pipeline)
 
-    def _speaker_state(self, speaker, pipeline):
-        # Serial requests consume one prefill draw per nonempty voice.
-        if speaker.prefix:
-            mx.random.normal((1, self.flow_lm.ldim))
-        # A grouped sentence can grow its own cache without mutating the prefix.
         state = {"flow_cache": self.flow_lm.make_cache()}
         if speaker.embedding is not None:
             state["voice_embedding"] = speaker.embedding
-        for cache, pair in zip(state["flow_cache"], speaker.prefix):
-            cache.state = pair
-        if speaker.supported:
+        if pipeline is not None and speaker.supported:
+            self._prefill_speaker(speaker, pipeline)
             state["_pipeline"] = pipeline
-            if speaker.prefix:
-                state["_speaker_prefix"] = speaker.prefix
+        elif speaker.conditioning is not None and speaker.length:
+            self._prefill_flow_cache(state, speaker.conditioning)
+        if speaker.prefix:
+            # Serial requests consume one prefill draw per nonempty voice.
+            mx.random.normal((1, self.flow_lm.ldim))
+            state["_speaker_prefix"] = speaker.prefix
+            for cache, pair in zip(state["flow_cache"], speaker.prefix):
+                cache.state = pair
         return state
 
     def generate(
@@ -603,6 +642,14 @@ class Model(nn.Module):
         **kwargs,
     ) -> Iterable[GenerationResult]:
         sampling = self._sampling_params(temperature, **kwargs)
+        prompt = self._resolve_audio_prompt(voice, ref_audio, verbose)
+        yield from self._generate_request(
+            text, prompt, sampling, stream, streaming_interval, frames_after_eos
+        )
+
+    def _generate_request(
+        self, text, prompt, sampling, stream, streaming_interval, frames_after_eos
+    ):
         warmup = None
         try:
             # Choose once for all sentences, even if warmup finishes mid-stream.
@@ -614,7 +661,6 @@ class Model(nn.Module):
                 warmup.pause()
             elif eligible:
                 pipeline = job.pipeline
-            prompt = self._resolve_audio_prompt(voice, ref_audio, verbose)
             model_state = self._request_state(prompt, pipeline)
             if warmup is not None:
                 model_state["_defer_compile"] = True
